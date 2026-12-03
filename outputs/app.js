@@ -18,6 +18,8 @@ const STORAGE_KEY = 'seatday-bookings-v1';
 const state = { lang: 'All', mood: 'All', query: '', savedOnly: false, sort: 'recommended', accessFilters: [], finishBy: 'any', movie: movies[0], date: 0, show: null, seats: [], groupSize: 2, focusSeat: 'A1', snacks: false, groupPoll: null };
 const SAVED_KEY = 'seatday-saved-movies-v1';
 const ALERT_KEY = 'seatday-release-alerts-v1';
+const API_BASE = (window.SEATDAY_API_URL || '').replace(/\/$/, '');
+const apiUrl = path => `${API_BASE}${path}`;
 const grid = document.querySelector('#grid');
 const backdrop = document.querySelector('#backdrop');
 const content = document.querySelector('#content');
@@ -243,7 +245,7 @@ function renderSeatMap() {
 }
 async function refreshServerState(showKey = '') {
   if (!serverMode) return;
-  const url = showKey ? `/api/bookings?showKey=${encodeURIComponent(showKey)}` : '/api/bookings';
+  const url = showKey ? apiUrl(`/api/bookings?showKey=${encodeURIComponent(showKey)}`) : apiUrl('/api/bookings');
   const response = await fetch(url, { cache: 'no-store' });
   if (!response.ok) throw new Error('Could not refresh bookings.');
   const data = await response.json();
@@ -330,7 +332,7 @@ function showConfirmation(booking) {
 }
 async function saveBooking(booking) {
   if (serverMode) {
-    const response = await fetch('/api/bookings', {
+    const response = await fetch(apiUrl('/api/bookings'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ...booking, snacks: state.snacks })
@@ -558,7 +560,7 @@ async function boot() {
   renderMovies();
   renderBookings();
   try {
-    const response = await fetch('/api/bookings', { cache: 'no-store' });
+    const response = await fetch(apiUrl('/api/bookings'), { cache: 'no-store' });
     if (!response.ok) throw new Error('No booking server');
     const data = await response.json();
     serverMode = true;
