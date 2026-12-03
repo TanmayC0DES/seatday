@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parent
 WEB_ROOT = ROOT / "outputs"
 DB_PATH = Path(os.environ.get("SEATDAY_DB_PATH", ROOT / "seatday.sqlite3"))
 PORT = int(os.environ.get("PORT", "8001"))
+ALLOWED_ORIGIN = os.environ.get("SEATDAY_ALLOWED_ORIGIN", "").rstrip("/")
 ROWS = set("ABCDEF")
 INITIAL_TAKEN = {"A2", "A3", "A9", "B6", "B7", "C1", "C2", "C10", "D5", "D6", "D7", "E3", "E10", "F1", "F11"}
 SEAT_RE = re.compile(r"^[A-F](?:[1-9]|1[0-2])$")
@@ -89,11 +90,41 @@ class SeatdayHandler(SimpleHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.add_cors_headers()
         self.end_headers()
         self.wfile.write(body)
 
+    def add_cors_headers(self) -> None:
+        origin = self.headers.get("Origin", "").rstrip("/")
+        if ALLOWED_ORIGIN and origin == ALLOWED_ORIGIN:
+            self.send_header("Access-Control-Allow-Origin", ALLOWED_ORIGIN)
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.send_header("Vary", "Origin")
+
+    def do_OPTIONS(self):
+        if urlparse(self.path).path != "/api/bookings":
+            self.send_json(404, {"error": "Not found"})
+            return
+        origin = self.headers.get("Origin", "").rstrip("/")
+        if not ALLOWED_ORIGIN or origin != ALLOWED_ORIGIN:
+            self.send_json(403, {"error": "Origin not allowed"})
+            return
+        self.send_response(204)
+        self.add_cors_headers()
+        self.send_header("Access-Control-Max-Age", "600")
+        self.end_headers()
+
     def do_GET(self):
         parsed = urlparse(self.path)
+        if parsed.path == "/health":
+            body = b"ok"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if parsed.path == "/api/bookings":
             show_key = parse_qs(parsed.query).get("showKey", [None])[0]
             self.send_json(200, snapshot(show_key))

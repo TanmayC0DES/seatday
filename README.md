@@ -14,11 +14,13 @@ Then open <http://localhost:8001>. Bookings are saved in `seatday.sqlite3`. The 
 
 The page can also be opened directly from `outputs/index.html`. In that local preview, bookings are saved in the browser and shared between tabs in the same browser. Use the server for shared bookings across devices.
 
-## GitHub Pages
+## Hosting layout
 
-The Pages workflow publishes the static site from `outputs/` whenever a commit is pushed to `main`. Pages can host the interface but cannot run the Python server, so hosted bookings use browser storage on that device. Shared bookings and cross-browser seat conflict prevention are available only when the Python/SQLite server is running. No payment is processed.
+The GitHub Pages workflow publishes a static preview from `outputs/`. The planned public setup uses Cloudflare Pages for the frontend and Render for the Python booking API. Cloudflare Pages cannot run the Python server, so the frontend will call the Render API through the URL in `outputs/config.js`.
 
-For a hosted demo with the existing Python booking API, deploy the repository as one Render web service with `python server.py` as the start command. To keep shared bookings between restarts, attach a persistent disk at `/var/data` and set `SEATDAY_DB_PATH=/var/data/seatday.sqlite3`. Persistent disks require a paid Render web service; Render's free service storage is ephemeral. The app reads Render's `PORT` setting automatically.
+`render.yaml` defines a free Render web service with `python server.py` as its start command and `/health` as its health check. Set `SEATDAY_ALLOWED_ORIGIN` on Render to the Cloudflare Pages domain so browsers can call the API. Free Render storage is temporary, so SQLite bookings may reset after a restart or sleep. No payment is processed.
+
+For uptime monitoring, add the Render service's `/health` URL to UptimeRobot. Its free plan checks every five minutes; those requests may keep a free Render instance active and use its monthly free instance hours. Render free services otherwise sleep after 15 idle minutes. The local SQLite database is excluded from Git.
 
 ## Included
 
