@@ -1,0 +1,6 @@
+.DS_Store
+__pycache__/
+*.py[cod]
+seatday.sqlite3
+seatday.sqlite3-shm
+seatday.sqlite3-wal
