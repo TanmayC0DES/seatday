@@ -325,7 +325,7 @@ function checkout() {
   const fee = Math.round(subtotal * .06);
   const snack = state.snacks ? 220 : 0;
   const cinema = cinemas[state.show.ci];
-  content.innerHTML = `<p class="kicker">ONE LAST LOOK</p><h2 id="modalTitle">Your movie night is almost set.</h2><p class="sub">${state.movie.title} · ${dates[state.date][2]} · ${state.show.time}</p>${steps(3)}<div class="checkout"><div><label class="field">Email address<input id="email" type="email" placeholder="you@example.com" autocomplete="email"></label><label class="field">Mobile number<input id="phone" type="tel" placeholder="Your number" autocomplete="tel"></label><label class="field">How would you like to pay?<select id="pay"><option>UPI</option><option>Card</option><option>Net banking</option></select></label><label class="snack"><input type="checkbox" id="snack" ${state.snacks ? 'checked' : ''}> Add a popcorn and drink combo <strong>₹220</strong></label><button class="btn pay" id="payNow">Confirm booking · ${money(subtotal + fee + snack)}</button><p class="fine">Demo checkout only. No payment will be taken.</p></div><aside class="summary"><h3>Here’s your plan</h3><div class="sumline"><span>${state.seats.length} × ${state.movie.title}</span><b>${money(subtotal)}</b></div><div class="sumline"><span>Booking fee</span><b>${money(fee)}</b></div>${state.snacks ? `<div class="sumline"><span>Snacks</span><b>₹220</b></div>` : ''}<div class="sumline"><span>Seats</span><b>${state.seats.join(', ')}</b></div><div class="sumline total"><span>Total</span><b>${money(subtotal + fee + snack)}</b></div></aside></div>`;
+  content.innerHTML = `<p class="kicker">ONE LAST LOOK</p><h2 id="modalTitle">Your movie night is almost set.</h2><p class="sub">${state.movie.title} · ${dates[state.date][2]} · ${state.show.time}</p>${steps(3)}<div class="checkout"><div><label class="field">Email address<input id="email" type="email" placeholder="you@example.com" autocomplete="email" required></label><label class="field">Mobile number<input id="phone" type="tel" placeholder="Your number" autocomplete="tel" required></label><label class="snack"><input type="checkbox" id="snack" ${state.snacks ? 'checked' : ''}> Add a popcorn and drink combo <strong>₹220</strong></label><button class="btn pay" id="payNow">Pay securely with Razorpay · ${money(subtotal + fee + snack)}</button><p class="fine">Razorpay Test Mode · no real money will be charged.</p></div><aside class="summary"><h3>Here’s your plan</h3><div class="sumline"><span>${state.seats.length} × ${state.movie.title}</span><b>${money(subtotal)}</b></div><div class="sumline"><span>Booking fee</span><b>${money(fee)}</b></div>${state.snacks ? `<div class="sumline"><span>Snacks</span><b>₹220</b></div>` : ''}<div class="sumline"><span>Seats</span><b>${state.seats.join(', ')}</b></div><div class="sumline total"><span>Total</span><b>${money(subtotal + fee + snack)}</b></div></aside></div>`;
 }
 function showConfirmation(booking) {
   content.innerHTML = `<div class="confirmation"><div class="check">✓</div><p class="kicker">ALL SET</p><h2 id="modalTitle">It’s a movie night!</h2><p class="sub">Your seats are saved in My bookings on this device.</p><div class="ticket"><h3>${booking.movieTitle}</h3><p>${booking.cinema}, Bengaluru</p><p>${booking.date} · ${booking.time}</p><p>Your seats: ${booking.seats.join(', ')}</p><div class="qr" aria-label="Sample ticket QR pattern"></div><p style="text-align:center">Sample ticket for this demo</p></div><button class="btn pay" id="done">Back to movies</button></div>`;
@@ -361,6 +361,7 @@ async function saveBooking(booking) {
   return reserve();
 }
 async function confirmBooking() {
+  if (!serverMode) { toast('Razorpay checkout needs the live booking service.'); return; }
   if (state.seats.length !== state.groupSize) {
     toast(`Choose ${state.groupSize} seats first and we’ll save them for you.`);
     return;
@@ -377,9 +378,29 @@ async function confirmBooking() {
   const booking = { id: `sw-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, showKey: currentShowKey(), movieId: state.movie.id, movieTitle: state.movie.title, cinema: cinema.name, date: dates[state.date][2], time: state.show.time, seats: [...state.seats], total, email, phone, createdAt: new Date().toISOString() };
   const button = document.querySelector('#payNow');
   button.disabled = true;
+  button.textContent = 'Opening secure checkout…';
+  try {
+    const orderResponse = await fetch(apiUrl('/api/payments/order'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ booking: { ...booking, snacks: state.snacks } }) });
+    const order = await orderResponse.json();
+    if (!orderResponse.ok) throw new Error(order.error || 'Could not start checkout.');
+    if (!window.Razorpay) await new Promise((resolve, reject) => { const script = document.createElement('script'); script.src = 'https://checkout.razorpay.com/v1/checkout.js'; script.onload = resolve; script.onerror = () => reject(new Error('Could not load Razorpay Checkout.')); document.head.appendChild(script); });
+    const checkout = new window.Razorpay({ key: order.keyId, amount: order.amount, currency: order.currency, order_id: order.orderId, name: 'Seatday', description: `${booking.movieTitle} · ${booking.seats.join(', ')}`, prefill: { name: '', email, contact: phone }, theme: { color: '#172823' }, handler: async response => {
+      try {
+        const verified = await fetch(apiUrl('/api/payments/verify'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(response) });
+        const data = await verified.json();
+        if (!verified.ok) throw new Error(data.error || 'Payment verification failed.');
+        await refreshServerState(); await refreshServerState(booking.showKey);
+        state.seats = []; renderBookings(); showConfirmation(data.booking);
+      } catch (error) { toast(error.message || 'We could not verify the payment. Contact support before paying again.'); button.disabled = false; button.textContent = `Retry verification · ${money(total)}`; }
+    }, modal: { ondismiss: () => { button.disabled = false; button.textContent = `Pay securely with Razorpay · ${money(total)}`; } } });
+    checkout.on('payment.failed', response => { button.disabled = false; button.textContent = `Pay securely with Razorpay · ${money(total)}`; toast(response.error?.description || 'Payment did not complete. No booking was saved.'); });
+    checkout.open();
+  } catch (error) {
+    button.disabled = false; button.textContent = `Pay securely with Razorpay · ${money(total)}`; toast(error.message || 'Could not start Razorpay checkout.'); return;
+  }
+  return;
+  /* Legacy demo booking path is intentionally not used for payment checkout. */
   let result;
-  try { result = await saveBooking(booking); }
-  catch { result = { ok: false, message: 'We couldn’t reach the booking service. Please try again.' }; }
   if (!result.ok) {
     if (serverMode && result.conflict) await refreshServerState(booking.showKey).catch(() => {});
     const taken = unavailableSeats(booking.showKey);
