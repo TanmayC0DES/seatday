@@ -18,8 +18,13 @@ const STORAGE_KEY = 'seatday-bookings-v1';
 const state = { lang: 'All', mood: 'All', query: '', savedOnly: false, sort: 'recommended', accessFilters: [], finishBy: 'any', movie: movies[0], date: 0, show: null, seats: [], groupSize: 2, focusSeat: 'A1', snacks: false, groupPoll: null };
 const SAVED_KEY = 'seatday-saved-movies-v1';
 const ALERT_KEY = 'seatday-release-alerts-v1';
+const AUTH_TOKEN_KEY = 'seatday-auth-token-v1';
 const API_BASE = (window.SEATDAY_API_URL || '').replace(/\/$/, '');
 const apiUrl = path => `${API_BASE}${path}`;
+const escapeHTML = value => String(value).replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
+let authToken = '';
+try { authToken = localStorage.getItem(AUTH_TOKEN_KEY) || ''; } catch {}
+const apiHeaders = () => authToken ? { Authorization: `Bearer ${authToken}` } : {};
 const grid = document.querySelector('#grid');
 const backdrop = document.querySelector('#backdrop');
 const content = document.querySelector('#content');
@@ -31,6 +36,7 @@ let tourPlaying = false;
 let memoryBookings = [];
 let serverMode = false;
 let serverBookings = null;
+let authUser = null;
 let liveTaken = new Map();
 let liveRefreshTimer = null;
 let savedMovieIds = readList(SAVED_KEY);
@@ -110,7 +116,7 @@ function openModal() { backdrop.classList.add('show'); document.body.style.overf
 function closeModal() { backdrop.classList.remove('show'); document.body.style.overflow = ''; clearInterval(liveRefreshTimer); liveRefreshTimer = null; }
 function money(value) { return `₹${Math.round(value).toLocaleString('en-IN')}`; }
 function safeBookings() {
-  if (serverMode && Array.isArray(serverBookings)) return serverBookings;
+  if (serverMode && authUser && Array.isArray(serverBookings)) return serverBookings;
   try {
     const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]');
     return Array.isArray(saved) ? saved : [];
@@ -246,7 +252,7 @@ function renderSeatMap() {
 async function refreshServerState(showKey = '') {
   if (!serverMode) return;
   const url = showKey ? apiUrl(`/api/bookings?showKey=${encodeURIComponent(showKey)}`) : apiUrl('/api/bookings');
-  const response = await fetch(url, { cache: 'no-store' });
+  const response = await fetch(url, { cache: 'no-store', credentials: 'include', headers: apiHeaders() });
   if (!response.ok) throw new Error('Could not refresh bookings.');
   const data = await response.json();
   serverBookings = Array.isArray(data.bookings) ? data.bookings : [];
@@ -306,8 +312,9 @@ function findGroup() {
 }
 function renderBookings() {
   const bookings = safeBookings();
+  document.querySelector('.bookings-note').textContent = authUser ? 'Your verified tickets are saved with your account.' : 'Your guest tickets stay on this device.';
   document.querySelector('#bookingCount').textContent = String(bookings.length);
-  document.querySelector('#clearBookings').hidden = bookings.length === 0 || serverMode;
+  document.querySelector('#clearBookings').hidden = bookings.length === 0 || (serverMode && Boolean(authUser));
   const list = document.querySelector('#bookingsList');
   if (!bookings.length) {
     list.innerHTML = '<div class="booking-empty">No bookings yet. Once you pick your seats, your plans will be here.</div>';
@@ -325,10 +332,10 @@ function checkout() {
   const fee = Math.round(subtotal * .06);
   const snack = state.snacks ? 220 : 0;
   const cinema = cinemas[state.show.ci];
-  content.innerHTML = `<p class="kicker">ONE LAST LOOK</p><h2 id="modalTitle">Your movie night is almost set.</h2><p class="sub">${state.movie.title} · ${dates[state.date][2]} · ${state.show.time}</p>${steps(3)}<div class="checkout"><div><label class="field">Email address<input id="email" type="email" placeholder="you@example.com" autocomplete="email" required></label><label class="field">Mobile number<input id="phone" type="tel" placeholder="Your number" autocomplete="tel" required></label><label class="snack"><input type="checkbox" id="snack" ${state.snacks ? 'checked' : ''}> Add a popcorn and drink combo <strong>₹220</strong></label><button class="btn pay" id="payNow">Pay securely with Razorpay · ${money(subtotal + fee + snack)}</button><p class="fine">Razorpay Test Mode · no real money will be charged.</p></div><aside class="summary"><h3>Here’s your plan</h3><div class="sumline"><span>${state.seats.length} × ${state.movie.title}</span><b>${money(subtotal)}</b></div><div class="sumline"><span>Booking fee</span><b>${money(fee)}</b></div>${state.snacks ? `<div class="sumline"><span>Snacks</span><b>₹220</b></div>` : ''}<div class="sumline"><span>Seats</span><b>${state.seats.join(', ')}</b></div><div class="sumline total"><span>Total</span><b>${money(subtotal + fee + snack)}</b></div></aside></div>`;
+  content.innerHTML = `<p class="kicker">ONE LAST LOOK</p><h2 id="modalTitle">Your movie night is almost set.</h2><p class="sub">${state.movie.title} · ${dates[state.date][2]} · ${state.show.time}</p>${steps(3)}<div class="checkout"><div><label class="field">Email address<input id="email" type="email" placeholder="you@example.com" autocomplete="email" value="${authUser ? escapeHTML(authUser.email) : ''}" required></label><label class="field">Mobile number<input id="phone" type="tel" placeholder="Your number" autocomplete="tel" required></label><label class="snack"><input type="checkbox" id="snack" ${state.snacks ? 'checked' : ''}> Add a popcorn and drink combo <strong>₹220</strong></label><button class="btn pay" id="payNow">Pay securely with Razorpay · ${money(subtotal + fee + snack)}</button><p class="fine">Razorpay Test Mode · no real money will be charged.</p></div><aside class="summary"><h3>Here’s your plan</h3><div class="sumline"><span>${state.seats.length} × ${state.movie.title}</span><b>${money(subtotal)}</b></div><div class="sumline"><span>Booking fee</span><b>${money(fee)}</b></div>${state.snacks ? `<div class="sumline"><span>Snacks</span><b>₹220</b></div>` : ''}<div class="sumline"><span>Seats</span><b>${state.seats.join(', ')}</b></div><div class="sumline total"><span>Total</span><b>${money(subtotal + fee + snack)}</b></div></aside></div>`;
 }
 function showConfirmation(booking) {
-  content.innerHTML = `<div class="confirmation"><div class="check">✓</div><p class="kicker">ALL SET</p><h2 id="modalTitle">It’s a movie night!</h2><p class="sub">Your seats are saved in My bookings on this device.</p><div class="ticket"><h3>${booking.movieTitle}</h3><p>${booking.cinema}, Bengaluru</p><p>${booking.date} · ${booking.time}</p><p>Your seats: ${booking.seats.join(', ')}</p><div class="qr" aria-label="Sample ticket QR pattern"></div><p style="text-align:center">Sample ticket for this demo</p></div><button class="btn pay" id="done">Back to movies</button></div>`;
+  content.innerHTML = `<div class="confirmation"><div class="check">✓</div><p class="kicker">ALL SET</p><h2 id="modalTitle">It’s a movie night!</h2><p class="sub">${authUser ? 'Your booking is saved to your Seatday account.' : 'Your booking is saved on this device.'}</p><div class="ticket"><h3>${booking.movieTitle}</h3><p>${booking.cinema}, Bengaluru</p><p>${booking.date} · ${booking.time}</p><p>Your seats: ${booking.seats.join(', ')}</p><div class="qr" aria-label="Sample ticket QR pattern"></div><p style="text-align:center">Sample ticket for this demo</p></div><button class="btn pay" id="done">Back to movies</button></div>`;
 }
 async function saveBooking(booking) {
   if (serverMode) {
@@ -380,16 +387,17 @@ async function confirmBooking() {
   button.disabled = true;
   button.textContent = 'Opening secure checkout…';
   try {
-    const orderResponse = await fetch(apiUrl('/api/payments/order'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ booking: { ...booking, snacks: state.snacks } }) });
+    const orderResponse = await fetch(apiUrl('/api/payments/order'), { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json', ...apiHeaders() }, body: JSON.stringify({ booking: { ...booking, snacks: state.snacks } }) });
     const order = await orderResponse.json();
     if (!orderResponse.ok) throw new Error(order.error || 'Could not start checkout.');
     if (!window.Razorpay) await new Promise((resolve, reject) => { const script = document.createElement('script'); script.src = 'https://checkout.razorpay.com/v1/checkout.js'; script.onload = resolve; script.onerror = () => reject(new Error('Could not load Razorpay Checkout.')); document.head.appendChild(script); });
     const checkout = new window.Razorpay({ key: order.keyId, amount: order.amount, currency: order.currency, order_id: order.orderId, name: 'Seatday', description: `${booking.movieTitle} · ${booking.seats.join(', ')}`, prefill: { name: '', email, contact: phone }, theme: { color: '#172823' }, handler: async response => {
       try {
-        const verified = await fetch(apiUrl('/api/payments/verify'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(response) });
+        const verified = await fetch(apiUrl('/api/payments/verify'), { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json', ...apiHeaders() }, body: JSON.stringify(response) });
         const data = await verified.json();
         if (!verified.ok) throw new Error(data.error || 'Payment verification failed.');
-        await refreshServerState(); await refreshServerState(booking.showKey);
+        if (authUser) { await refreshServerState(); await refreshServerState(booking.showKey); }
+        else { const guestBookings = safeBookings(); writeList(STORAGE_KEY, [...guestBookings, data.booking]); memoryBookings = [...guestBookings, data.booking]; }
         state.seats = []; renderBookings(); showConfirmation(data.booking);
       } catch (error) { toast(error.message || 'We could not verify the payment. Contact support before paying again.'); button.disabled = false; button.textContent = `Retry verification · ${money(total)}`; }
     }, modal: { ondismiss: () => { button.disabled = false; button.textContent = `Pay securely with Razorpay · ${money(total)}`; } } });
@@ -490,34 +498,66 @@ document.querySelector('#allMovies').addEventListener('click', () => {
   updateSavedCount(); renderMovies();
 });
 document.querySelector('#login').addEventListener('click', openLogin);
+function updateLoginButton() {
+  const button = document.querySelector('#login');
+  button.textContent = authUser ? 'Account' : 'Log in';
+  button.setAttribute('aria-label', authUser ? `Account for ${authUser.email}` : 'Log in');
+  button.title = authUser ? authUser.email : 'Log in';
+}
 function openLogin() {
+  if (authUser) {
+    content.innerHTML = `<div class="account-panel"><p class="eyebrow">SEATDAY ACCOUNT</p><h2 id="modalTitle">You’re signed in.</h2><p class="account-email">${escapeHTML(authUser.email)}</p><p>Your verified bookings are saved to this account.</p><div class="account-actions"><button class="btn auth-submit" id="viewAccountBookings" type="button">View my bookings</button><button class="guest-button" id="logoutButton" type="button">Sign out</button></div></div>`;
+    openModal();
+    document.querySelector('#viewAccountBookings').addEventListener('click', () => { closeModal(); document.querySelector('#my-bookings').scrollIntoView({ behavior: 'smooth' }); });
+    document.querySelector('#logoutButton').addEventListener('click', async () => {
+      try {
+        const response = await fetch(apiUrl('/api/auth/logout'), { method: 'POST', credentials: 'include', headers: apiHeaders() });
+        if (!response.ok) throw new Error();
+        authToken = ''; try { localStorage.removeItem(AUTH_TOKEN_KEY); } catch {}
+        authUser = null; serverBookings = null; updateLoginButton(); renderBookings(); closeModal(); toast('You’ve signed out. You can keep exploring as a guest.');
+      } catch { toast('We couldn’t sign you out right now. Please try again.'); }
+    });
+    return;
+  }
+  let mode = 'login';
+  const renderForm = () => {
   content.innerHTML = `<div class="login-page">
     <section class="login-story" aria-label="Seatday membership">
       <a class="login-brand" href="#"><span class="brand-icon">s</span> seatday</a>
       <div class="login-story-copy"><span class="login-kicker"><i></i> YOUR NEXT NIGHT OUT</span><h2>Good films.<br>Better together.</h2><p>Keep your plans close and make your next movie night easy to pick up.</p><div class="login-perks"><span><b>01</b> Your movie plans in one place</span><span><b>02</b> A seat plan ready when you are</span></div></div>
       <small class="login-story-foot">A little more movie night, a little less planning.</small>
     </section>
-    <section class="login-form-side"><div class="login-form-head"><p class="eyebrow">WELCOME TO SEATDAY</p><h2>Sign in</h2><p>Use your email to continue to your plans.</p></div>
-      <form id="loginForm" class="login-form" novalidate>
+    <section class="login-form-side"><div class="login-form-head"><p class="eyebrow">WELCOME TO SEATDAY</p><h2>${mode === 'signup' ? 'Create your account' : 'Sign in'}</h2><p>${mode === 'signup' ? 'Save your movie plans and bookings together.' : 'Pick up your plans wherever you left off.'}</p></div>
+      <form id="loginForm" class="login-form">
         <label class="auth-field">Email address<input id="loginEmail" name="email" type="email" placeholder="you@example.com" autocomplete="email" required></label>
-        <label class="auth-field">Password<span class="password-wrap"><input id="loginPassword" name="password" type="password" placeholder="Enter your password" autocomplete="current-password" required><button type="button" class="password-toggle" id="togglePassword" aria-label="Show password">Show</button></span></label>
-        <button type="button" class="forgot-link" id="forgotPassword">Forgot password?</button>
-        <button class="btn auth-submit" type="submit">Sign in <span aria-hidden="true">→</span></button>
+        <label class="auth-field">Password<span class="password-wrap"><input id="loginPassword" name="password" type="password" placeholder="${mode === 'signup' ? 'At least 8 characters' : 'Enter your password'}" autocomplete="${mode === 'signup' ? 'new-password' : 'current-password'}" minlength="${mode === 'signup' ? 8 : 1}" required><button type="button" class="password-toggle" id="togglePassword" aria-label="Show password">Show</button></span></label>
+        ${mode === 'login' ? '<button type="button" class="forgot-link" id="forgotPassword">Forgot password?</button>' : ''}
+        <p class="auth-message" id="authMessage" role="status" aria-live="polite"></p>
+        <button class="btn auth-submit" type="submit">${mode === 'signup' ? 'Create account' : 'Sign in'} <span aria-hidden="true">→</span></button>
       </form>
-      <div class="auth-divider"><span>OR</span></div><button class="guest-button" id="continueGuest" type="button">Continue exploring as a guest</button>
-      <p class="auth-signup">New to Seatday? <button id="createAccount" type="button">Create an account</button></p>
-      <p class="auth-demo"><span>ⓘ</span> Sign-in is a preview right now. Your account and bookings are not linked yet.</p>
+      <div class="auth-divider"><span>OR</span></div><button class="guest-button" id="continueGuest" type="button">Continue as a guest</button>
+      <p class="auth-signup">${mode === 'signup' ? 'Already have an account?' : 'New to Seatday?'} <button id="switchAuth" type="button">${mode === 'signup' ? 'Sign in' : 'Create an account'}</button></p>
+      <p class="auth-demo"><span>ⓘ</span> Guest bookings stay on this device. Sign in to keep bookings with your account.</p>
     </section>
   </div>`;
-  openModal();
-  const form = document.querySelector('#loginForm');
-  form.addEventListener('submit', event => {
+  document.querySelector('#loginForm').addEventListener('submit', async event => {
     event.preventDefault();
     const email = document.querySelector('#loginEmail');
     const password = document.querySelector('#loginPassword');
-    if (!email.value.trim() || !email.validity.valid) { email.focus(); email.reportValidity(); return; }
-    if (!password.value) { password.focus(); password.reportValidity(); return; }
-    toast('Sign-in is not connected yet. You can continue as a guest.');
+    const message = document.querySelector('#authMessage');
+    const submit = document.querySelector('.auth-submit');
+    submit.disabled = true; message.textContent = '';
+    try {
+      const response = await fetch(apiUrl(mode === 'signup' ? '/api/auth/signup' : '/api/auth/login'), { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json', ...apiHeaders() }, body: JSON.stringify({ email: email.value.trim(), password: password.value }) });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || 'We couldn’t sign you in. Please try again.');
+      authUser = data.user; authToken = data.token || ''; try { localStorage.setItem(AUTH_TOKEN_KEY, authToken); } catch {} updateLoginButton();
+      await refreshServerState().catch(() => {});
+      closeModal(); toast(mode === 'signup' ? 'Your Seatday account is ready.' : 'Welcome back to Seatday.');
+    } catch (error) {
+      message.textContent = error.message || 'Could not reach Seatday. Please try again.';
+      submit.disabled = false;
+    }
   });
   document.querySelector('#togglePassword').addEventListener('click', event => {
     const input = document.querySelector('#loginPassword');
@@ -526,10 +566,12 @@ function openLogin() {
     event.currentTarget.textContent = visible ? 'Hide' : 'Show';
     event.currentTarget.setAttribute('aria-label', visible ? 'Hide password' : 'Show password');
   });
-  document.querySelector('#forgotPassword').addEventListener('click', () => toast('Password recovery will be available when sign-in is connected.'));
-  document.querySelector('#createAccount').addEventListener('click', () => toast('Account creation will be available when sign-in is connected.'));
+  document.querySelector('#forgotPassword')?.addEventListener('click', () => toast('Password reset isn’t available yet. You can keep exploring as a guest.'));
+  document.querySelector('#switchAuth').addEventListener('click', () => { mode = mode === 'signup' ? 'login' : 'signup'; renderForm(); });
   document.querySelector('#continueGuest').addEventListener('click', closeModal);
   document.querySelector('#loginEmail').focus();
+  };
+  renderForm(); openModal();
 }
 document.querySelectorAll('.notify').forEach(button => {
   const alertId = button.dataset.alert;
@@ -622,7 +664,11 @@ async function boot() {
   renderMovies();
   renderBookings();
   try {
-    const response = await fetch(apiUrl('/api/bookings'), { cache: 'no-store' });
+    const session = await fetch(apiUrl('/api/auth/me'), { cache: 'no-store', credentials: 'include', headers: apiHeaders() });
+    if (session.ok) authUser = (await session.json()).user;
+    else if (session.status === 401 && authToken) { authToken = ''; try { localStorage.removeItem(AUTH_TOKEN_KEY); } catch {} }
+    updateLoginButton();
+    const response = await fetch(apiUrl('/api/bookings'), { cache: 'no-store', credentials: 'include', headers: apiHeaders() });
     if (!response.ok) throw new Error('No booking server');
     const data = await response.json();
     serverMode = true;
