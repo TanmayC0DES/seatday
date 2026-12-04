@@ -468,7 +468,48 @@ document.querySelector('#allMovies').addEventListener('click', () => {
   document.querySelectorAll('[data-mood]').forEach(button => button.classList.toggle('on', button.dataset.mood === 'All'));
   updateSavedCount(); renderMovies();
 });
-document.querySelector('#login').addEventListener('click', () => toast('Sign-in will be ready soon. You can browse and book in this demo.'));
+document.querySelector('#login').addEventListener('click', openLogin);
+function openLogin() {
+  content.innerHTML = `<div class="login-page">
+    <section class="login-story" aria-label="Seatday membership">
+      <a class="login-brand" href="#"><span class="brand-icon">s</span> seatday</a>
+      <div class="login-story-copy"><span class="login-kicker"><i></i> YOUR NEXT NIGHT OUT</span><h2>Good films.<br>Better together.</h2><p>Keep your plans close and make your next movie night easy to pick up.</p><div class="login-perks"><span><b>01</b> Your movie plans in one place</span><span><b>02</b> A seat plan ready when you are</span></div></div>
+      <small class="login-story-foot">A little more movie night, a little less planning.</small>
+    </section>
+    <section class="login-form-side"><div class="login-form-head"><p class="eyebrow">WELCOME TO SEATDAY</p><h2>Sign in</h2><p>Use your email to continue to your plans.</p></div>
+      <form id="loginForm" class="login-form" novalidate>
+        <label class="auth-field">Email address<input id="loginEmail" name="email" type="email" placeholder="you@example.com" autocomplete="email" required></label>
+        <label class="auth-field">Password<span class="password-wrap"><input id="loginPassword" name="password" type="password" placeholder="Enter your password" autocomplete="current-password" required><button type="button" class="password-toggle" id="togglePassword" aria-label="Show password">Show</button></span></label>
+        <button type="button" class="forgot-link" id="forgotPassword">Forgot password?</button>
+        <button class="btn auth-submit" type="submit">Sign in <span aria-hidden="true">→</span></button>
+      </form>
+      <div class="auth-divider"><span>OR</span></div><button class="guest-button" id="continueGuest" type="button">Continue exploring as a guest</button>
+      <p class="auth-signup">New to Seatday? <button id="createAccount" type="button">Create an account</button></p>
+      <p class="auth-demo"><span>ⓘ</span> Sign-in is a preview right now. Your account and bookings are not linked yet.</p>
+    </section>
+  </div>`;
+  openModal();
+  const form = document.querySelector('#loginForm');
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    const email = document.querySelector('#loginEmail');
+    const password = document.querySelector('#loginPassword');
+    if (!email.value.trim() || !email.validity.valid) { email.focus(); email.reportValidity(); return; }
+    if (!password.value) { password.focus(); password.reportValidity(); return; }
+    toast('Sign-in is not connected yet. You can continue as a guest.');
+  });
+  document.querySelector('#togglePassword').addEventListener('click', event => {
+    const input = document.querySelector('#loginPassword');
+    const visible = input.type === 'password';
+    input.type = visible ? 'text' : 'password';
+    event.currentTarget.textContent = visible ? 'Hide' : 'Show';
+    event.currentTarget.setAttribute('aria-label', visible ? 'Hide password' : 'Show password');
+  });
+  document.querySelector('#forgotPassword').addEventListener('click', () => toast('Password recovery will be available when sign-in is connected.'));
+  document.querySelector('#createAccount').addEventListener('click', () => toast('Account creation will be available when sign-in is connected.'));
+  document.querySelector('#continueGuest').addEventListener('click', closeModal);
+  document.querySelector('#loginEmail').focus();
+}
 document.querySelectorAll('.notify').forEach(button => {
   const alertId = button.dataset.alert;
   const update = () => { const active = releaseAlerts.includes(alertId); button.classList.toggle('is-on', active); button.textContent = active ? '✓ Saved to release radar' : '＋ Add to release radar'; };
