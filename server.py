@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import os
 import re
+import secrets
 import sqlite3
 import urllib.error
 import urllib.request
@@ -40,8 +41,21 @@ def connect() -> sqlite3.Connection:
 def initialize() -> None:
     with closing(connect()) as db:
         db.executescript("""
+            CREATE TABLE IF NOT EXISTS users (
+                id TEXT PRIMARY KEY,
+                email TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                password_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS sessions (
+                session_hash TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                expires_at TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS bookings (
                 id TEXT PRIMARY KEY,
+                user_id TEXT REFERENCES users(id),
                 show_key TEXT NOT NULL,
                 movie_id TEXT NOT NULL,
                 movie_title TEXT NOT NULL,
@@ -64,9 +78,14 @@ def initialize() -> None:
                 order_id TEXT PRIMARY KEY,
                 booking_json TEXT NOT NULL,
                 amount_paise INTEGER NOT NULL,
+                user_id TEXT REFERENCES users(id),
                 created_at TEXT NOT NULL
             );
         """)
+        for table in ("bookings", "pending_payments"):
+            columns = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+            if "user_id" not in columns:
+                db.execute(f"ALTER TABLE {table} ADD COLUMN user_id TEXT REFERENCES users(id)")
 
 
 def booking_dict(row: sqlite3.Row) -> dict:
@@ -78,9 +97,9 @@ def booking_dict(row: sqlite3.Row) -> dict:
     }
 
 
-def snapshot(show_key: str | None = None) -> dict:
+def snapshot(show_key: str | None = None, user_id: str | None = None) -> dict:
     with closing(connect()) as db:
-        rows = db.execute("SELECT * FROM bookings ORDER BY created_at").fetchall()
+        rows = db.execute("SELECT * FROM bookings WHERE user_id=? ORDER BY created_at", (user_id,)).fetchall() if user_id else []
         if show_key:
             reserved = {row[0] for row in db.execute("SELECT seat_code FROM reservations WHERE show_key = ?", (show_key,))}
             taken = sorted(INITIAL_TAKEN | reserved)
@@ -96,13 +115,15 @@ class SeatdayHandler(SimpleHTTPRequestHandler):
     def log_message(self, fmt, *args):
         print(f"[{self.log_date_time_string()}] {fmt % args}")
 
-    def send_json(self, status: int, payload: dict) -> None:
+    def send_json(self, status: int, payload: dict, extra_headers: dict | None = None) -> None:
         body = json.dumps(payload).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.add_cors_headers()
+        for name, value in (extra_headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
 
@@ -111,11 +132,12 @@ class SeatdayHandler(SimpleHTTPRequestHandler):
         if ALLOWED_ORIGIN and origin == ALLOWED_ORIGIN:
             self.send_header("Access-Control-Allow-Origin", ALLOWED_ORIGIN)
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+            self.send_header("Access-Control-Allow-Credentials", "true")
             self.send_header("Vary", "Origin")
 
     def do_OPTIONS(self):
-        if urlparse(self.path).path not in ("/api/bookings", "/api/payments/order", "/api/payments/verify"):
+        if urlparse(self.path).path not in ("/api/bookings", "/api/payments/order", "/api/payments/verify", "/api/auth/me", "/api/auth/signup", "/api/auth/login", "/api/auth/logout"):
             self.send_json(404, {"error": "Not found"})
             return
         origin = self.headers.get("Origin", "").rstrip("/")
@@ -139,7 +161,12 @@ class SeatdayHandler(SimpleHTTPRequestHandler):
             return
         if parsed.path == "/api/bookings":
             show_key = parse_qs(parsed.query).get("showKey", [None])[0]
-            self.send_json(200, snapshot(show_key))
+            user = self.current_user()
+            self.send_json(200, snapshot(show_key, user["id"] if user else None))
+            return
+        if parsed.path == "/api/auth/me":
+            user = self.current_user()
+            self.send_json(200 if user else 401, {"user": user} if user else {"error": "Sign in to see your account."})
             return
         if parsed.path == "/":
             self.path = "/index.html"
@@ -147,6 +174,22 @@ class SeatdayHandler(SimpleHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
+        if path in ("/api/auth/signup", "/api/auth/login", "/api/auth/logout"):
+            if path == "/api/auth/logout":
+                self.logout_user()
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                payload = json.loads(self.rfile.read(length))
+                if not isinstance(payload, dict): raise ValueError
+            except (ValueError, json.JSONDecodeError):
+                self.send_json(400, {"error": "Please enter a valid email and password."})
+                return
+            if path.endswith("signup"):
+                self.create_user(payload)
+            else:
+                self.login_user(payload)
+            return
         if path in ("/api/payments/order", "/api/payments/verify"):
             if not RAZORPAY_KEY_ID or not RAZORPAY_KEY_SECRET:
                 self.send_json(503, {"error": "Razorpay test keys are not configured on the booking service yet."})
@@ -238,6 +281,77 @@ class SeatdayHandler(SimpleHTTPRequestHandler):
         except (urllib.error.URLError, TimeoutError) as error:
             raise ValueError("Razorpay could not be reached. Please try again.") from error
 
+    def cookie_options(self, value: str, max_age: int) -> str:
+        secure = self.headers.get("Origin", "").startswith("https://")
+        same_site = "None" if secure else "Lax"
+        cookie = f"seatday_session={value}; Path=/; HttpOnly; SameSite={same_site}; Max-Age={max_age}"
+        return cookie + ("; Secure" if secure else "")
+
+    def current_user(self) -> dict | None:
+        authorization = self.headers.get("Authorization", "")
+        token = authorization[7:].strip() if authorization.lower().startswith("bearer ") else ""
+        if not token:
+            token = next((part.strip().split("=", 1)[1] for part in self.headers.get("Cookie", "").split(";") if part.strip().startswith("seatday_session=")), "")
+        if not token:
+            return None
+        session_hash = hashlib.sha256(token.encode()).hexdigest()
+        with closing(connect()) as db:
+            row = db.execute("SELECT users.id, users.email FROM sessions JOIN users ON users.id=sessions.user_id WHERE sessions.session_hash=? AND sessions.expires_at>?", (session_hash, datetime.now(timezone.utc).isoformat())).fetchone()
+        return {"id": row["id"], "email": row["email"]} if row else None
+
+    def set_user_session(self, user) -> None:
+        token = secrets.token_urlsafe(32)
+        now = datetime.now(timezone.utc)
+        expires_at = datetime.fromtimestamp(now.timestamp() + 60 * 60 * 24 * 30, timezone.utc).isoformat()
+        with closing(connect()) as db:
+            db.execute("DELETE FROM sessions WHERE expires_at<=?", (now.isoformat(),))
+            db.execute("INSERT INTO sessions(session_hash,user_id,expires_at,created_at) VALUES(?,?,?,?)", (hashlib.sha256(token.encode()).hexdigest(), user["id"], expires_at, now.isoformat()))
+        self.send_json(200, {"user": {"id": user["id"], "email": user["email"]}, "token": token}, {"Set-Cookie": self.cookie_options(token, 60 * 60 * 24 * 30)})
+
+    @staticmethod
+    def password_digest(password: str, salt: bytes) -> str:
+        return hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 260_000).hex()
+
+    def create_user(self, payload: dict) -> None:
+        email, password = payload.get("email"), payload.get("password")
+        if not isinstance(email, str) or not re.fullmatch(r"[^\s@]{1,64}@[^\s@.]+(?:\.[^\s@.]+)+", email.strip()) or not isinstance(password, str) or not 8 <= len(password) <= 256:
+            self.send_json(400, {"error": "Enter a valid email and a password of at least 8 characters."}); return
+        salt = secrets.token_bytes(16)
+        user = {"id": f"usr-{uuid.uuid4().hex}", "email": email.strip().lower(), "password_hash": f"pbkdf2_sha256${salt.hex()}${self.password_digest(password, salt)}"}
+        try:
+            with closing(connect()) as db:
+                db.execute("INSERT INTO users(id,email,password_hash,created_at) VALUES(?,?,?,?)", (user["id"], user["email"], user["password_hash"], datetime.now(timezone.utc).isoformat()))
+        except sqlite3.IntegrityError:
+            self.send_json(409, {"error": "An account with that email already exists. Sign in instead."}); return
+        self.set_user_session(user)
+
+    def login_user(self, payload: dict) -> None:
+        email, password = payload.get("email"), payload.get("password")
+        if not isinstance(email, str) or not isinstance(password, str):
+            self.send_json(400, {"error": "Enter your email and password."}); return
+        with closing(connect()) as db:
+            user = db.execute("SELECT id,email,password_hash FROM users WHERE email=? COLLATE NOCASE", (email.strip(),)).fetchone()
+        valid = False
+        if user:
+            try:
+                _, salt_hex, saved = user["password_hash"].split("$", 2)
+                valid = hmac.compare_digest(self.password_digest(password, bytes.fromhex(salt_hex)), saved)
+            except (ValueError, TypeError):
+                valid = False
+        if not valid:
+            self.send_json(401, {"error": "That email and password don’t match. Please try again."}); return
+        self.set_user_session(user)
+
+    def logout_user(self) -> None:
+        authorization = self.headers.get("Authorization", "")
+        token = authorization[7:].strip() if authorization.lower().startswith("bearer ") else ""
+        if not token:
+            token = next((part.strip().split("=", 1)[1] for part in self.headers.get("Cookie", "").split(";") if part.strip().startswith("seatday_session=")), "")
+        if token:
+            with closing(connect()) as db:
+                db.execute("DELETE FROM sessions WHERE session_hash=?", (hashlib.sha256(token.encode()).hexdigest(),))
+        self.send_json(200, {"ok": True}, {"Set-Cookie": self.cookie_options("", 0)})
+
     def create_payment_order(self, payload: dict) -> None:
         booking = payload.get("booking")
         if not isinstance(booking, dict):
@@ -257,8 +371,9 @@ class SeatdayHandler(SimpleHTTPRequestHandler):
             if conflict:
                 self.send_json(409, {"error": "Someone just booked one of those seats. Please choose another."}); return
             order = self.razorpay_request("POST", "orders", {"amount": amount * 100, "currency": "INR", "receipt": f"sd_{uuid.uuid4().hex[:24]}", "notes": {"movie": booking["movieTitle"], "seats": ",".join(seats)}})
+            user = self.current_user()
             with closing(connect()) as db:
-                db.execute("INSERT INTO pending_payments(order_id, booking_json, amount_paise, created_at) VALUES(?,?,?,?)", (order["id"], json.dumps(booking), amount * 100, datetime.now(timezone.utc).isoformat()))
+                db.execute("INSERT INTO pending_payments(order_id, booking_json, amount_paise, user_id, created_at) VALUES(?,?,?,?,?)", (order["id"], json.dumps(booking), amount * 100, user["id"] if user else None, datetime.now(timezone.utc).isoformat()))
             self.send_json(200, {"keyId": RAZORPAY_KEY_ID, "orderId": order["id"], "amount": amount * 100, "currency": "INR"})
         except (ValueError, KeyError) as error:
             self.send_json(502, {"error": str(error) or "Unable to create Razorpay order."})
@@ -278,7 +393,7 @@ class SeatdayHandler(SimpleHTTPRequestHandler):
             self.send_json(402, {"error": "Payment is not confirmed yet. Please check Razorpay and try again."}); return
         with closing(connect()) as db:
             db.execute("BEGIN IMMEDIATE")
-            pending = db.execute("SELECT booking_json, amount_paise FROM pending_payments WHERE order_id=?", (order_id,)).fetchone()
+            pending = db.execute("SELECT booking_json, amount_paise, user_id FROM pending_payments WHERE order_id=?", (order_id,)).fetchone()
             if not pending:
                 db.execute("ROLLBACK"); self.send_json(404, {"error": "This checkout has expired or was already completed."}); return
             if payment.get("amount") != pending["amount_paise"]:
@@ -292,7 +407,7 @@ class SeatdayHandler(SimpleHTTPRequestHandler):
             booking_id = f"sd-{uuid.uuid4().hex}"
             created = datetime.now(timezone.utc).isoformat()
             total = pending["amount_paise"]
-            db.execute("INSERT INTO bookings(id,show_key,movie_id,movie_title,cinema,show_date,show_time,seats_json,total_cents,email,phone,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", (booking_id, booking["showKey"], booking["movieId"], booking["movieTitle"], booking["cinema"], booking["date"], booking["time"], json.dumps(seats), total, booking["email"], booking["phone"], created))
+            db.execute("INSERT INTO bookings(id,user_id,show_key,movie_id,movie_title,cinema,show_date,show_time,seats_json,total_cents,email,phone,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", (booking_id, pending["user_id"], booking["showKey"], booking["movieId"], booking["movieTitle"], booking["cinema"], booking["date"], booking["time"], json.dumps(seats), total, booking["email"], booking["phone"], created))
             db.executemany("INSERT INTO reservations(show_key,seat_code,booking_id) VALUES(?,?,?)", [(booking["showKey"], seat, booking_id) for seat in seats])
             db.execute("DELETE FROM pending_payments WHERE order_id=?", (order_id,))
             db.execute("COMMIT")
