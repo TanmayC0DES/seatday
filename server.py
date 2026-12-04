@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import json
+import hashlib
+import hmac
 import os
 import re
 import sqlite3
+import urllib.error
+import urllib.request
 import uuid
 from contextlib import closing
 from datetime import datetime, timezone
@@ -21,6 +25,8 @@ ALLOWED_ORIGIN = os.environ.get("SEATDAY_ALLOWED_ORIGIN", "").rstrip("/")
 ROWS = set("ABCDEF")
 INITIAL_TAKEN = {"A2", "A3", "A9", "B6", "B7", "C1", "C2", "C10", "D5", "D6", "D7", "E3", "E10", "F1", "F11"}
 SEAT_RE = re.compile(r"^[A-F](?:[1-9]|1[0-2])$")
+RAZORPAY_KEY_ID = os.environ.get("RAZORPAY_KEY_ID", "")
+RAZORPAY_KEY_SECRET = os.environ.get("RAZORPAY_KEY_SECRET", "")
 
 
 def connect() -> sqlite3.Connection:
@@ -53,6 +59,12 @@ def initialize() -> None:
                 seat_code TEXT NOT NULL,
                 booking_id TEXT NOT NULL REFERENCES bookings(id) ON DELETE CASCADE,
                 PRIMARY KEY(show_key, seat_code)
+            );
+            CREATE TABLE IF NOT EXISTS pending_payments (
+                order_id TEXT PRIMARY KEY,
+                booking_json TEXT NOT NULL,
+                amount_paise INTEGER NOT NULL,
+                created_at TEXT NOT NULL
             );
         """)
 
@@ -103,7 +115,7 @@ class SeatdayHandler(SimpleHTTPRequestHandler):
             self.send_header("Vary", "Origin")
 
     def do_OPTIONS(self):
-        if urlparse(self.path).path != "/api/bookings":
+        if urlparse(self.path).path not in ("/api/bookings", "/api/payments/order", "/api/payments/verify"):
             self.send_json(404, {"error": "Not found"})
             return
         origin = self.headers.get("Origin", "").rstrip("/")
@@ -134,7 +146,27 @@ class SeatdayHandler(SimpleHTTPRequestHandler):
         super().do_GET()
 
     def do_POST(self):
-        if urlparse(self.path).path != "/api/bookings":
+        path = urlparse(self.path).path
+        if path in ("/api/payments/order", "/api/payments/verify"):
+            if not RAZORPAY_KEY_ID or not RAZORPAY_KEY_SECRET:
+                self.send_json(503, {"error": "Razorpay test keys are not configured on the booking service yet."})
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                payload = json.loads(self.rfile.read(length))
+                if not isinstance(payload, dict): raise ValueError
+            except (ValueError, json.JSONDecodeError):
+                self.send_json(400, {"error": "Please send valid checkout details."})
+                return
+            if path.endswith("/order"):
+                self.create_payment_order(payload)
+            else:
+                self.verify_payment(payload)
+            return
+        if path == "/api/bookings":
+            self.send_json(410, {"error": "Bookings are created only after a verified Razorpay payment."})
+            return
+        if path != "/api/bookings":
             self.send_json(404, {"error": "Not found"})
             return
         try:
@@ -186,6 +218,85 @@ class SeatdayHandler(SimpleHTTPRequestHandler):
             "cinema": payload["cinema"], "show_date": payload["date"], "show_time": payload["time"],
             "seats_json": json.dumps(seats), "total_cents": total, "created_at": created_at,
         })})
+
+    def razorpay_request(self, method: str, path: str, data: dict) -> dict:
+        credentials = f"{RAZORPAY_KEY_ID}:{RAZORPAY_KEY_SECRET}".encode()
+        auth = __import__("base64").b64encode(credentials).decode()
+        request = urllib.request.Request(
+            f"https://api.razorpay.com/v1/{path}",
+            data=json.dumps(data).encode() if method == "POST" else None,
+            headers={"Authorization": f"Basic {auth}", "Content-Type": "application/json"},
+            method=method,
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=15) as response:
+                return json.loads(response.read())
+        except urllib.error.HTTPError as error:
+            detail = error.read().decode("utf-8", "replace")
+            print(f"Razorpay API returned {error.code}: {detail[:500]}")
+            raise ValueError("Razorpay could not start this payment. Please try again.") from error
+        except (urllib.error.URLError, TimeoutError) as error:
+            raise ValueError("Razorpay could not be reached. Please try again.") from error
+
+    def create_payment_order(self, payload: dict) -> None:
+        booking = payload.get("booking")
+        if not isinstance(booking, dict):
+            self.send_json(400, {"error": "Booking details are missing."}); return
+        seats = booking.get("seats")
+        required = ("showKey", "movieId", "movieTitle", "cinema", "date", "time", "email", "phone")
+        if any(not isinstance(booking.get(key), str) or not booking[key].strip() for key in required) or not isinstance(seats, list) or not 1 <= len(seats) <= 6 or len(set(seats)) != len(seats) or any(not isinstance(seat, str) or not SEAT_RE.fullmatch(seat) for seat in seats):
+            self.send_json(400, {"error": "Some booking details are invalid."}); return
+        if INITIAL_TAKEN.intersection(seats):
+            self.send_json(409, {"error": "One of those seats is already taken. Please choose another."}); return
+        subtotal = sum(480 if seat.startswith("F") else 360 if seat.startswith("E") else 260 for seat in seats)
+        amount = subtotal + round(subtotal * .06) + (220 if booking.get("snacks") else 0)
+        try:
+            with closing(connect()) as db:
+                placeholders = ",".join("?" for _ in seats)
+                conflict = db.execute(f"SELECT 1 FROM reservations WHERE show_key=? AND seat_code IN ({placeholders})", [booking["showKey"], *seats]).fetchone()
+            if conflict:
+                self.send_json(409, {"error": "Someone just booked one of those seats. Please choose another."}); return
+            order = self.razorpay_request("POST", "orders", {"amount": amount * 100, "currency": "INR", "receipt": f"sd_{uuid.uuid4().hex[:24]}", "notes": {"movie": booking["movieTitle"], "seats": ",".join(seats)}})
+            with closing(connect()) as db:
+                db.execute("INSERT INTO pending_payments(order_id, booking_json, amount_paise, created_at) VALUES(?,?,?,?)", (order["id"], json.dumps(booking), amount * 100, datetime.now(timezone.utc).isoformat()))
+            self.send_json(200, {"keyId": RAZORPAY_KEY_ID, "orderId": order["id"], "amount": amount * 100, "currency": "INR"})
+        except (ValueError, KeyError) as error:
+            self.send_json(502, {"error": str(error) or "Unable to create Razorpay order."})
+
+    def verify_payment(self, payload: dict) -> None:
+        order_id, payment_id, signature = (payload.get(key) for key in ("razorpay_order_id", "razorpay_payment_id", "razorpay_signature"))
+        if not all(isinstance(value, str) and value for value in (order_id, payment_id, signature)):
+            self.send_json(400, {"error": "Razorpay payment details are incomplete."}); return
+        expected = hmac.new(RAZORPAY_KEY_SECRET.encode(), f"{order_id}|{payment_id}".encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expected, signature):
+            self.send_json(400, {"error": "Razorpay could not verify this payment."}); return
+        try:
+            payment = self.razorpay_request("GET", f"payments/{payment_id}", {})
+        except ValueError as error:
+            self.send_json(502, {"error": str(error)}); return
+        if payment.get("order_id") != order_id or payment.get("status") != "captured":
+            self.send_json(402, {"error": "Payment is not confirmed yet. Please check Razorpay and try again."}); return
+        with closing(connect()) as db:
+            db.execute("BEGIN IMMEDIATE")
+            pending = db.execute("SELECT booking_json, amount_paise FROM pending_payments WHERE order_id=?", (order_id,)).fetchone()
+            if not pending:
+                db.execute("ROLLBACK"); self.send_json(404, {"error": "This checkout has expired or was already completed."}); return
+            if payment.get("amount") != pending["amount_paise"]:
+                db.execute("ROLLBACK"); self.send_json(400, {"error": "The verified payment amount does not match this booking."}); return
+            booking = json.loads(pending["booking_json"])
+            seats = booking["seats"]
+            placeholders = ",".join("?" for _ in seats)
+            conflicts = db.execute(f"SELECT seat_code FROM reservations WHERE show_key=? AND seat_code IN ({placeholders})", [booking["showKey"], *seats]).fetchall()
+            if conflicts:
+                db.execute("ROLLBACK"); self.send_json(409, {"error": "Payment succeeded but those seats have since been taken. Contact support with payment ID " + payment_id}); return
+            booking_id = f"sd-{uuid.uuid4().hex}"
+            created = datetime.now(timezone.utc).isoformat()
+            total = pending["amount_paise"]
+            db.execute("INSERT INTO bookings(id,show_key,movie_id,movie_title,cinema,show_date,show_time,seats_json,total_cents,email,phone,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", (booking_id, booking["showKey"], booking["movieId"], booking["movieTitle"], booking["cinema"], booking["date"], booking["time"], json.dumps(seats), total, booking["email"], booking["phone"], created))
+            db.executemany("INSERT INTO reservations(show_key,seat_code,booking_id) VALUES(?,?,?)", [(booking["showKey"], seat, booking_id) for seat in seats])
+            db.execute("DELETE FROM pending_payments WHERE order_id=?", (order_id,))
+            db.execute("COMMIT")
+        self.send_json(201, {"booking": {"id": booking_id, "showKey": booking["showKey"], "movieId": booking["movieId"], "movieTitle": booking["movieTitle"], "cinema": booking["cinema"], "date": booking["date"], "time": booking["time"], "seats": seats, "total": total / 100, "createdAt": created}})
 
 
 if __name__ == "__main__":

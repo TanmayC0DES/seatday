@@ -18,7 +18,7 @@ The page can also be opened directly from `outputs/index.html`. In that local pr
 
 The GitHub Pages workflow publishes a static preview from `outputs/`. The planned public setup uses Cloudflare Pages for the frontend and Render for the Python booking API. Cloudflare Pages cannot run the Python server, so the frontend will call the Render API through the URL in `outputs/config.js`.
 
-`render.yaml` defines a free Render web service with `python server.py` as its start command and `/health` as its health check. Set `SEATDAY_ALLOWED_ORIGIN` on Render to the Cloudflare Pages domain so browsers can call the API. Free Render storage is temporary, so SQLite bookings may reset after a restart or sleep. No payment is processed.
+`render.yaml` defines a free Render web service with `python server.py` as its start command and `/health` as its health check. Set `SEATDAY_ALLOWED_ORIGIN` on Render to the Cloudflare Pages domain so browsers can call the API. Razorpay Test Mode checkout uses three Render environment variables: `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, and the existing `SEATDAY_ALLOWED_ORIGIN`. Keep the key secret on Render; the API creates orders and verifies captured payments before creating a seat booking. Use Razorpay Test Mode keys only. Without keys, checkout stays disabled with a clear configuration message. Free Render storage is temporary, so SQLite bookings may reset after a restart or sleep.
 
 For uptime monitoring, add the Render service's `/health` URL to UptimeRobot. Its free plan checks every five minutes; those requests may keep a free Render instance active and use its monthly free instance hours. Render free services otherwise sleep after 15 idle minutes. The local SQLite database is excluded from Git.
 
@@ -34,4 +34,4 @@ For uptime monitoring, add the Render service's `/health` URL to UptimeRobot. It
 - Persistent booking history and collision handling
 - Responsive layout for phone and desktop
 
-Movie, cinema, showtime, and accessibility details are sample data. Confirm access features with the cinema before relying on them; this demo does not take payment.
+Movie, cinema, showtime, and accessibility details are sample data. Confirm access features with the cinema before relying on them. Razorpay integration is for Test Mode only; do not use live keys for this prototype.
